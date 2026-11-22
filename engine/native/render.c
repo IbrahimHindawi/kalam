@@ -599,6 +599,20 @@ void kh_tonemap(uint16_t order, float multiplier, int show_outline) {
     const float exposure[] = {multiplier, show_ramp, (float)swap.width, (float)swap.height};
     const float outline_color[] = {1.f, .82f, .12f, show_outline ? 1.f : 0.f};
     bgfx_set_view_rect(order, 0, 0, swap.width, swap.height, 0, 1);
+#ifdef KALAM_NATIVE_EDITOR
+    float rect[4];
+    kh_viewport_rect(rect);
+    const int x = SDL_clamp((int)rect[0], 0, swap.width);
+    const int y = SDL_clamp((int)rect[1], 0, swap.height);
+    const int right = SDL_clamp((int)(rect[0] + rect[2]), x, swap.width);
+    const int bottom = SDL_clamp((int)(rect[1] + rect[3]), y, swap.height);
+    bgfx_set_view_clear(order, BGFX_CLEAR_COLOR, 0x16191dff, 1, 0);
+    if (right == x || bottom == y) {
+        bgfx_touch(order);
+        return;
+    }
+    bgfx_set_scissor(x, y, right - x, bottom - y);
+#endif
     bind_mesh(quad);
     bgfx_set_texture(0, samplers[SCREEN], bgfx_get_texture(hdr, 0),
                      BGFX_SAMPLER_UVW_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT);

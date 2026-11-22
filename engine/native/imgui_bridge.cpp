@@ -18,6 +18,8 @@ struct Platform {
     ImFont *gameFont = nullptr;
     bgfx_texture_handle_t panel{Invalid}, button{Invalid};
     ImGuiID dockspace = 0;
+    bool viewport_ready = false;
+    float viewport_rect[4]{};
     bgfx_program_handle_t program{Invalid};
     bgfx_uniform_handle_t sampler{Invalid};
     bgfx_texture_handle_t font{Invalid};
@@ -295,7 +297,11 @@ void kh_ui_event(const SDL_Event *event) {
     ImGui_ImplSDL3_ProcessEvent(event);
 }
 
-bool kh_ui_captures_keyboard(void) { return ImGui::GetIO().WantCaptureKeyboard; }
+bool kh_ui_captures_keyboard(void) {
+    if (!ImGui::GetIO().WantCaptureKeyboard) return false;
+    auto *viewport = ImGui::FindWindowByName("Viewport");
+    return !viewport || ImGui::GetCurrentContext()->NavWindow != viewport || kh_ui_uses_escape();
+}
 
 bool kh_ui_uses_escape(void) {
     return ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive() ||
@@ -330,10 +336,8 @@ bool kh_ui_gizmo_event(const SDL_Event *event) {
 }
 
 bool kh_ui_viewport_rect(float rect[4]) {
-    const auto *node = platform.dockspace ? ImGui::DockBuilderGetCentralNode(platform.dockspace) : nullptr;
-    if (!node || node->Size.x < 1 || node->Size.y < 1) return false;
-    rect[0] = node->Pos.x; rect[1] = node->Pos.y;
-    rect[2] = node->Size.x; rect[3] = node->Size.y;
+    if (!platform.viewport_ready) return false;
+    std::copy_n(platform.viewport_rect, 4, rect);
     return true;
 }
 
@@ -344,7 +348,7 @@ bool kh_ui_viewport_hit(float x, float y) {
         ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) return false;
     ImGuiWindow *hovered = nullptr, *underMoving = nullptr;
     ImGui::FindHoveredWindowEx(ImVec2(x, y), true, &hovered, &underMoving);
-    return !hovered;
+    return hovered && hovered == ImGui::FindWindowByName("Viewport");
 }
 
 int kh_ui_draw(float exposure) {
@@ -375,7 +379,7 @@ void ki_dock(const char *sceneName, const char *documentName, float left, float 
     const auto *viewport = ImGui::GetMainViewport();
     const auto id = ImGui::GetID("KalamWorkspace");
     platform.dockspace = id;
-    const auto flags = ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingOverCentralNode;
+    const ImGuiDockNodeFlags flags = ImGuiDockNodeFlags_None;
     if (!ImGui::DockBuilderGetNode(id) && viewport->WorkSize.x > 0 && viewport->WorkSize.y > 0) {
         ImGui::DockBuilderAddNode(id, flags | ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodeSize(id, viewport->WorkSize);
@@ -386,7 +390,30 @@ void ki_dock(const char *sceneName, const char *documentName, float left, float 
         ImGui::DockBuilderDockWindow(documentName, document);
         ImGui::DockBuilderFinish(id);
     }
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
     ImGui::DockSpaceOverViewport(id, viewport, flags);
+    ImGui::PopStyleColor();
+}
+void ki_viewport(void) {
+    const auto *center = ImGui::DockBuilderGetCentralNode(platform.dockspace);
+    if (center) ImGui::SetNextWindowDockID(center->ID, ImGuiCond_FirstUseEver);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    const bool visible = ImGui::Begin("Viewport", nullptr, ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    platform.viewport_ready = true;
+    std::fill_n(platform.viewport_rect, 4, 0.f);
+    if (visible) {
+        const auto min = ImGui::GetCursorScreenPos();
+        const auto size = ImGui::GetContentRegionAvail();
+        const auto &clip = ImGui::GetCurrentWindow()->InnerClipRect;
+        const float x = std::max(min.x, clip.Min.x), y = std::max(min.y, clip.Min.y);
+        platform.viewport_rect[0] = x;
+        platform.viewport_rect[1] = y;
+        platform.viewport_rect[2] = std::max(0.f, std::min(min.x + size.x, clip.Max.x) - x);
+        platform.viewport_rect[3] = std::max(0.f, std::min(min.y + size.y, clip.Max.y) - y);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
 }
 bool ki_begin(const char *label) { return ImGui::Begin(label); }
 bool ki_tool_begin(const char *label, bool *open, uint32_t dock) {
@@ -540,7 +567,7 @@ bool ki_popup(const char *name, bool modal) {
 void ki_end_popup(void) { ImGui::EndPopup(); }
 void ki_close_popup(void) { ImGui::CloseCurrentPopup(); }
 void ki_focus_first(void) { if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere(); }
-void ki_focus_viewport(void) { ImGui::SetWindowFocus(nullptr); }
+void ki_focus_viewport(void) { ImGui::SetWindowFocus("Viewport"); }
 void ki_clear_active(void) { ImGui::ClearActiveID(); }
 uint32_t ki_active(void) { return ImGui::GetActiveID(); }
 uint32_t ki_key_state(void) {
@@ -580,8 +607,8 @@ void ki_dummy(float w, float h) { ImGui::Dummy({w, h}); }
 void ki_cursor_resize(void) { ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll); }
 void *ki_draw_list(bool viewport) {
     if (!viewport) return ImGui::GetWindowDrawList();
-    const auto *node = ImGui::DockBuilderGetNode(platform.dockspace);
-    return node && node->HostWindow ? node->HostWindow->DrawList : nullptr;
+    const auto *window = ImGui::FindWindowByName("Viewport");
+    return window ? window->DrawList : nullptr;
 }
 void ki_clip(void *list, bool push, const float *rect) {
     auto *draw = static_cast<ImDrawList *>(list);

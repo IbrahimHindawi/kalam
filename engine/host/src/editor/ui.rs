@@ -2,6 +2,7 @@ use glam::Vec2;
 use std::ffi::{c_char, c_void, CStr, CString};
 
 extern "C" {
+    pub fn ki_viewport();
     pub fn ki_dock(a: *const c_char, b: *const c_char, left: f32, right: f32);
     pub fn ki_begin(label: *const c_char) -> bool;
     pub fn ki_tool_begin(label: *const c_char, open: *mut bool, dock: u32) -> bool;

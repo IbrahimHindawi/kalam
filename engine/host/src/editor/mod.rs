@@ -763,7 +763,10 @@ impl Editor {
         self.toolbar();
         let (display, _) = frame_input();
         let right = (440. / (display.x * 0.83_f32)).clamp(0.32, 0.52);
-        unsafe { ki_dock(c"Scene".as_ptr(), c"Document".as_ptr(), 0.17, right) };
+        unsafe {
+            ki_dock(c"Scene".as_ptr(), c"Document".as_ptr(), 0.17, right);
+            ki_viewport();
+        }
         self.gizmo
             .draw(self.play != Play::Playing, &self.selection, &self.document);
         self.scene_panel();

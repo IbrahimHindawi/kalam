@@ -13,6 +13,7 @@ bool kh_ui_captures_keyboard(void);
 bool kh_ui_uses_escape(void);
 bool kh_ui_viewport_hit(float x, float y);
 bool kh_ui_viewport_rect(float rect[4]);
+void kh_viewport_rect(float rect[4]);
 bool kh_ui_take_frame_selection(void);
 void kh_ui_focus_viewport(void);
 bool kh_ui_project_document(size_t index, bool open);
