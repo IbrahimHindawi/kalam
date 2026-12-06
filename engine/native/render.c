@@ -12,8 +12,8 @@ enum { SHADOW, SCENE, TONE, SPRITE, SKIN_SHADOW, SKIN_SCENE, FX_QUADS, FX_MESH, 
        EDITOR_UI,
 #endif
        PASS_COUNT };
-enum { BASE, MATERIAL, LIGHT_DIR, LIGHT_COLOR, EYE, LIGHT_VP, FLAGS, EXPOSURE, OUTLINE_COLOR, TINT, FX_UV, FX_SCROLL, FX_OPACITY, FX_MAPS, FX_DISSOLVE, FX_WAVE, FX_WAVE_SHAPE, MSDF_RANGE, UNIFORM_COUNT };
-enum { BASE_TEX, MATERIAL_TEX, SHADOW_TEX, IRRADIANCE, PREFILTER, DFG, SCREEN, SKIN_PALETTE, NORMAL_TEX, FX_OPACITY_TEX, FX_RAMP_TEX, FX_DISSOLVE_TEX, SAMPLER_COUNT };
+enum { BASE, MATERIAL, LIGHT_DIR, LIGHT_COLOR, EYE, LIGHT_VP, FLAGS, EXPOSURE, OUTLINE_COLOR, TINT, FX_UV, FX_SCROLL, FX_OPACITY, FX_MAPS, FX_DISSOLVE, FX_WAVE, FX_WAVE_SHAPE, MSDF_RANGE, FOG, FOG_SHAPE, BLOOM, AMBIENT, UNIFORM_COUNT };
+enum { BASE_TEX, MATERIAL_TEX, SHADOW_TEX, IRRADIANCE, PREFILTER, DFG, SCREEN, SKIN_PALETTE, NORMAL_TEX, FX_OPACITY_TEX, FX_RAMP_TEX, FX_DISSOLVE_TEX, BLOOM_TEX, SAMPLER_COUNT };
 static const char *const pass_names[] = {"depth", "pbr", "tone", "sprite", "depth_skin", "pbr_skin", "world_fx", "mesh_fx", "msdf"
 #ifdef KALAM_NATIVE_EDITOR
                                         , "editor_ui"
@@ -23,14 +23,35 @@ static const char *const uniform_names[] = {"u_baseColor",   "u_material", "u_li
                                             "u_lightColor",  "u_eye",      "u_lightViewProj",
                                             "u_cameraFlags", "u_exposure", "u_outlineColor", "u_tint",
                                             "u_fxUvRect", "u_fxScroll", "u_fxOpacity", "u_fxMaps",
-                                            "u_fxDissolve", "u_fxWave", "u_fxWaveShape", "u_msdfRange"};
+                                            "u_fxDissolve", "u_fxWave", "u_fxWaveShape", "u_msdfRange",
+                                            "u_fog", "u_fogShape", "u_bloom", "u_ambient"};
 static const char *const sampler_names[] = {"s_baseColor", "s_material", "s_shadow", "s_irradiance",
                                             "s_prefilter", "s_dfg",      "s_color", "s_skinPalette", "s_normal",
-                                            "s_fxOpacity", "s_fxRamp", "s_fxDissolve"};
+                                            "s_fxOpacity", "s_fxRamp", "s_fxDissolve", "s_bloom"};
 static bgfx_program_handle_t programs[PASS_COUNT];
 static bgfx_uniform_handle_t uniforms[UNIFORM_COUNT], samplers[SAMPLER_COUNT];
 static bgfx_texture_handle_t env[3];
 static bgfx_frame_buffer_handle_t shadow, hdr;
+/* Atmosphere: exponential height fog, bloom and the scene clear color. All zero means off,
+   which keeps the original look for games that never call kh_set_atmosphere. */
+static float atmo_fog[4], atmo_shape[4], atmo_bloom[4], atmo_ambient[4];
+static uint32_t atmo_clear;
+static float atmo_eye[4];
+static bool atmo_clear_set;
+void kh_set_atmosphere(const float fog[4], const float shape[4], const float bloom[4], const float ambient[4],
+                       uint32_t clear, int use_clear) {
+    memcpy(atmo_ambient, ambient, sizeof(atmo_ambient));
+    memcpy(atmo_fog, fog, sizeof(atmo_fog));
+    memcpy(atmo_shape, shape, sizeof(atmo_shape));
+    memcpy(atmo_bloom, bloom, sizeof(atmo_bloom));
+    atmo_clear = clear;
+    atmo_clear_set = use_clear != 0;
+}
+static void set_fog_uniforms(void) {
+    bgfx_set_uniform(uniforms[EYE], atmo_eye, 1);
+    bgfx_set_uniform(uniforms[FOG], atmo_fog, 1);
+    bgfx_set_uniform(uniforms[FOG_SHAPE], atmo_shape, 1);
+}
 static bgfx_vertex_layout_t vertex_layout, skin_layout, fx_layout, text_layout;
 static bgfx_swap_chain_t swap;
 static unsigned frames;
@@ -233,12 +254,33 @@ static bool load_environment(int index, const char *name, int width, int levels,
         SDL_Log("Invalid environment fixture %s", name);
     return VALID(env[index]);
 }
-static bgfx_frame_buffer_handle_t target(uint16_t w, uint16_t h, bgfx_texture_format_t fmt) {
+// Scene color uses 4x MSAA when the device supports it, so thin geometry stays stable.
+// bgfx resolves the color attachment before the tonemap samples it. KALAM_MSAA=0 disables it.
+static uint64_t scene_msaa(bgfx_texture_format_t fmt) {
+    const char *setting = SDL_getenv("KALAM_MSAA");
+    if (setting && SDL_strcmp(setting, "0") == 0)
+        return 0;
+    const bgfx_caps_t *caps = bgfx_get_caps();
+    const uint32_t required = BGFX_CAPS_FORMAT_TEXTURE_MSAA | BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA;
+    return (caps->formats[fmt] & required) == required &&
+        (caps->formats[BGFX_TEXTURE_FORMAT_D16] & BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA)
+        ? BGFX_TEXTURE_RT_MSAA_X4 : 0;
+}
+/* Prefer 24-bit depth for the scene so distant thin geometry does not fight; fall back to D16. */
+static bgfx_texture_format_t scene_depth(uint64_t samples) {
+    const uint32_t need = BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER | (samples ? BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA : 0);
+    return (bgfx_get_caps()->formats[BGFX_TEXTURE_FORMAT_D24S8] & need) == need ? BGFX_TEXTURE_FORMAT_D24S8
+                                                                              : BGFX_TEXTURE_FORMAT_D16;
+}
+static bgfx_frame_buffer_handle_t target(uint16_t w, uint16_t h, bgfx_texture_format_t fmt, bool msaa) {
     bgfx_frame_buffer_handle_t fb = {INVALID};
-    const uint64_t flags = BGFX_TEXTURE_RT | BGFX_SAMPLER_UVW_CLAMP;
+    const uint64_t samples = msaa ? scene_msaa(fmt) : 0;
+    const uint64_t flags = (samples ? samples : BGFX_TEXTURE_RT) | BGFX_SAMPLER_UVW_CLAMP;
+    /* The scene target (msaa) carries mips; bgfx regenerates them on resolve for the bloom. */
     bgfx_texture_handle_t attachments[2] = {
-        bgfx_create_texture_2d(w, h, false, 1, fmt, flags, NULL, 0),
-        bgfx_create_texture_2d(w, h, false, 1, BGFX_TEXTURE_FORMAT_D16, BGFX_TEXTURE_RT_WRITE_ONLY, NULL, 0)};
+        bgfx_create_texture_2d(w, h, msaa, 1, fmt, flags, NULL, 0),
+        bgfx_create_texture_2d(w, h, false, 1, msaa ? scene_depth(samples) : BGFX_TEXTURE_FORMAT_D16,
+                               BGFX_TEXTURE_RT_WRITE_ONLY | samples, NULL, 0)};
     if (VALID(attachments[0]) && VALID(attachments[1]))
         fb = bgfx_create_frame_buffer_from_handles(2, attachments, true);
     if (!VALID(fb))
@@ -252,6 +294,11 @@ static uint32_t rectangle(float left, float top, float right, float bottom) {
                        right, bottom, 0, 0, 0, 1, 1, 1, left,  bottom, 0, 0, 0, 1, 0, 1};
     return kh_mesh(v, 4, quad_indices, 6);
 }
+/* KALAM_VSYNC=0 presents without waiting for the display, to measure real frame cost. */
+static uint32_t reset_flags(void) {
+    const char *setting = SDL_getenv("KALAM_VSYNC");
+    return setting && SDL_strcmp(setting, "0") == 0 ? BGFX_RESET_NONE : BGFX_RESET_VSYNC;
+}
 int renderer_open(void *native, uint32_t w, uint32_t h) {
     if (!w || !h || w > UINT16_MAX || h > UINT16_MAX)
         return 0;
@@ -263,7 +310,10 @@ int renderer_open(void *native, uint32_t w, uint32_t h) {
     init.swapChain.width = w;
     init.swapChain.height = h;
     init.swapChain.formatDepthStencil = BGFX_TEXTURE_FORMAT_COUNT;
-    init.reset = BGFX_RESET_VSYNC;
+    init.reset = reset_flags();
+    // Dense procedural geometry and FX can submit tens of thousands of quads per frame.
+    init.limits.maxTransientVbSize = 32u << 20;
+    init.limits.maxTransientIbSize = 8u << 20;
     swap = init.swapChain;
     if (!bgfx_init(&init)) {
         SDL_Log("bgfx initialization failed for %s", bgfx_get_renderer_name(init.type));
@@ -335,8 +385,8 @@ int renderer_open(void *native, uint32_t w, uint32_t h) {
     overlay = rectangle(-.96f, .94f, -.76f, .74f);
     const unsigned char rgba[] = {240, 50, 20, 220, 30, 240, 90, 200, 30, 60, 190, 210, 242, 170, 30, 0};
     icon = kh_texture(rgba, 2, 2, 0);
-    shadow = target(1024, 1024, BGFX_TEXTURE_FORMAT_RGBA16F);
-    hdr = target(w, h, BGFX_TEXTURE_FORMAT_RGBA16F);
+    shadow = target(1024, 1024, BGFX_TEXTURE_FORMAT_RGBA16F, false);
+    hdr = target(w, h, BGFX_TEXTURE_FORMAT_RGBA16F, true);
     if (!quad || !overlay || !icon || !VALID(shadow) || !VALID(hdr))
         goto fail;
 #ifdef KALAM_NATIVE_EDITOR
@@ -384,12 +434,12 @@ void renderer_close(void) {
 int renderer_resize(uint32_t w, uint32_t h) {
     if (!w || !h || w > UINT16_MAX || h > UINT16_MAX)
         return 0;
-    bgfx_frame_buffer_handle_t replacement = target((uint16_t)w, (uint16_t)h, BGFX_TEXTURE_FORMAT_RGBA16F);
+    bgfx_frame_buffer_handle_t replacement = target((uint16_t)w, (uint16_t)h, BGFX_TEXTURE_FORMAT_RGBA16F, true);
     if (!VALID(replacement))
         return 0;
     swap.width = w;
     swap.height = h;
-    bgfx_reset(BGFX_RESET_VSYNC, &swap);
+    bgfx_reset(reset_flags(), &swap);
     bgfx_destroy_frame_buffer(hdr);
     hdr = replacement;
     return 1;
@@ -403,6 +453,8 @@ void kh_begin_geometry(uint16_t order, int shadow_pass, const float *view, const
 #endif
     bgfx_set_view_transform(order, view, proj);
     bgfx_set_view_frame_buffer(order, shadow_pass ? shadow : hdr);
+    if (!shadow_pass && atmo_clear_set)
+        clear = atmo_clear;
     bgfx_set_view_clear(order, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, clear, 1, 0);
     bgfx_set_view_rect(order, 0, 0, shadow_pass ? 1024 : swap.width, shadow_pass ? 1024 : swap.height, 0, 1);
     bgfx_touch(order);
@@ -450,6 +502,9 @@ int kh_draw_lit(uint16_t order, uint32_t mesh, const float *model, const float *
     bgfx_set_transform(model, 1);
     float camera_flags[] = {bgfx_get_caps()->originBottomLeft ? 0.5f : flags[0], flags[1], flags[2], normal_tex ? 1.f : 0.f};
     const float *values[] = {color, material, light_dir, light_color, eye, light_vp, camera_flags};
+    memcpy(atmo_eye, eye, sizeof(atmo_eye));
+    set_fog_uniforms();
+    bgfx_set_uniform(uniforms[AMBIENT], atmo_ambient, 1);
     for (int i = BASE; i <= FLAGS; i++)
         bgfx_set_uniform(uniforms[i], values[i], 1);
     bgfx_set_texture(0, samplers[BASE_TEX], textures[base_tex % SLOTS], UINT32_MAX);
@@ -507,6 +562,7 @@ int kh_fx_quads(uint16_t order, const uint32_t maps[3], uint32_t flags, const fl
     for (int i = 0; i < 3; i++)
         bgfx_set_texture((uint8_t)i, samplers[slots[i]], textures[maps[i] % SLOTS], BGFX_SAMPLER_UVW_CLAMP);
     bgfx_set_uniform(uniforms[FX_OPACITY], opacity, 1);
+    set_fog_uniforms();
     fx_state(flags);
     bgfx_submit(order, programs[FX_QUADS], 0, BGFX_DISCARD_ALL);
     return (int)count;
@@ -546,8 +602,10 @@ void kh_tonemap(uint16_t order, float multiplier, int show_outline) {
     bind_mesh(quad);
     bgfx_set_texture(0, samplers[SCREEN], bgfx_get_texture(hdr, 0),
                      BGFX_SAMPLER_UVW_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT);
+    bgfx_set_texture(1, samplers[BLOOM_TEX], bgfx_get_texture(hdr, 0), BGFX_SAMPLER_UVW_CLAMP);
     bgfx_set_uniform(uniforms[EXPOSURE], exposure, 1);
     bgfx_set_uniform(uniforms[OUTLINE_COLOR], outline_color, 1);
+    bgfx_set_uniform(uniforms[BLOOM], atmo_bloom, 1);
     bgfx_set_state(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A, 0);
     bgfx_submit(order, programs[TONE], 0, BGFX_DISCARD_ALL);
 }
@@ -577,6 +635,14 @@ static int panel_draw(uint16_t order, uint32_t texture, uint16_t x, uint16_t y, 
 
 int kh_lens_draw(uint16_t order, uint32_t texture, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     return panel_draw(order, texture, x, y, w, h, 0);
+}
+
+/* Alpha-blended overlay in its own view. Views 16 and up draw after the game panels and text,
+   in increasing order, so each layer can have its own rectangle. */
+int kh_overlay_layer(uint16_t layer, uint32_t texture, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    if (layer > 200 || !w || !h)
+        return 0;
+    return panel_draw((uint16_t)(16 + layer), texture, x, y, w, h, BGFX_STATE_BLEND_ALPHA);
 }
 
 int kh_game_overlay(uint16_t order, uint32_t texture, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {

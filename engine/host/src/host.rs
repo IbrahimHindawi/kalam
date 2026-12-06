@@ -28,6 +28,7 @@ extern "C" {
     fn kh_lens_input(x: *mut f32, y: *mut f32) -> u32;
     fn kh_lens_draw(order: u16, texture: u32, x: u16, y: u16, w: u16, h: u16) -> i32;
     fn kh_game_overlay(order: u16, texture: u32, x: u16, y: u16, w: u16, h: u16) -> i32;
+    fn kh_overlay_layer(layer: u16, texture: u32, x: u16, y: u16, w: u16, h: u16) -> i32;
     fn kh_msdf_text(
         texture: u32,
         glyphs: *const kalam_runtime::msdf::GlyphQuad,
@@ -207,6 +208,17 @@ impl Assets {
             && unsafe { kh_lens_draw(5, texture, x, y, width, height) } == 0
         {
             return Err("overlay submission failed".into());
+        }
+        Ok(())
+    }
+
+    /// Draw an alpha-blended texture on overlay `layer` (0-200). Each layer keeps its own
+    /// rectangle and higher layers draw on top, above the game panels and text.
+    pub fn overlay_layer(&self, layer: u16, handle: Handle<Texture>, rect: [u16; 4]) -> Result<(), String> {
+        let texture = self.textures.get(handle).ok_or("invalid overlay texture")?;
+        let [x, y, width, height] = rect;
+        if width != 0 && height != 0 && unsafe { kh_overlay_layer(layer, texture, x, y, width, height) } == 0 {
+            return Err("overlay layer submission failed".into());
         }
         Ok(())
     }
@@ -712,7 +724,7 @@ pub fn render_view_at_fx(
             0xffff_ffff,
         )
     };
-    for item in list {
+    for item in list.iter().filter(|_| crate::game::shadows_enabled()) {
         let mesh = assets.meshes.get(item.mesh).ok_or("invalid shadow mesh")?;
         if unsafe { kh_draw_shadow(SHADOW, mesh, item.model.as_ref().as_ptr(), palette(item)?) }
             == 0

@@ -261,6 +261,90 @@ extern "C" {
     );
     fn kh_play_input(cursor: *mut f32, rect: *mut f32, bindings: *const u32) -> u32;
     fn kh_play_audio(samples: *const f32, count: i32);
+    fn kh_set_window_title(title: *const std::ffi::c_char);
+    fn kh_capture_frame(path: *const std::ffi::c_char);
+    fn kh_key_state(name: *const std::ffi::c_char) -> u32;
+    fn kh_set_atmosphere(fog: *const f32, shape: *const f32, bloom: *const f32, ambient: *const f32, clear: u32, use_clear: i32);
+}
+
+static SHADOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the sun's shadow-map pass on or off for following frames.
+pub fn set_shadows(enabled: bool) {
+    SHADOWS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn shadows_enabled() -> bool {
+    SHADOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// State of any key by its SDL name, such as "W", "Left Shift" or "Space".
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Key {
+    pub held: bool,
+    /// Went down since the previous frame.
+    pub pressed: bool,
+}
+
+pub fn key(name: &str) -> Key {
+    let Ok(name) = CString::new(name) else { return Key::default() };
+    let bits = unsafe { kh_key_state(name.as_ptr()) };
+    Key { held: bits & 1 != 0, pressed: bits & 2 != 0 }
+}
+
+/// Scene-wide atmosphere. The default turns every effect off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Atmosphere {
+    /// Linear fog color, added in proportion to the fog amount.
+    pub fog_color: [f32; 3],
+    /// Fog per meter of view distance at `fog_base` height.
+    pub fog_density: f32,
+    /// Fog thins by e for every 1/falloff meters above `fog_base`.
+    pub fog_falloff: f32,
+    pub fog_base: f32,
+    /// Extra fog brightness when looking toward the sun (forward scattering).
+    pub fog_glow: f32,
+    /// Largest fog amount, so very distant bright things still show through.
+    pub fog_max: f32,
+    /// Bloom strength; zero disables it.
+    pub bloom: f32,
+    /// Scene-linear brightness where bloom starts.
+    pub bloom_threshold: f32,
+    /// Width of the soft knee above the threshold.
+    pub bloom_knee: f32,
+    /// Weight of the widest blur relative to the tightest (0..1).
+    pub bloom_spread: f32,
+    /// Image-based ambient light multiplier; `None` keeps it at full strength.
+    pub ambient: Option<[f32; 3]>,
+    /// Clear color in sRGB bytes; `None` keeps the engine default.
+    pub clear: Option<[u8; 3]>,
+}
+
+/// Set fog, bloom and the clear color for every following frame.
+pub fn set_atmosphere(a: &Atmosphere) {
+    let [r, g, b] = a.fog_color;
+    let fog = [r, g, b, a.fog_density];
+    let shape = [a.fog_falloff, a.fog_base, a.fog_glow, a.fog_max];
+    let bloom = [a.bloom, a.bloom_threshold, a.bloom_knee, a.bloom_spread];
+    let ambient = a.ambient.map_or([0.; 4], |[r, g, b]| [r, g, b, 1.]);
+    let clear = a.clear.map_or(0, |[r, g, b]| u32::from_be_bytes([r, g, b, 0]));
+    unsafe {
+        kh_set_atmosphere(fog.as_ptr(), shape.as_ptr(), bloom.as_ptr(), ambient.as_ptr(), clear, i32::from(a.clear.is_some()))
+    };
+}
+
+/// Save the next presented frame as `<path>.tga`. Used to record footage frame by frame.
+pub fn capture_frame(path: &str) {
+    if let Ok(path) = CString::new(path) {
+        unsafe { kh_capture_frame(path.as_ptr()) };
+    }
+}
+
+/// Replace the native window title. Titles with interior NUL bytes are ignored.
+pub fn set_window_title(title: &str) {
+    if let Ok(title) = CString::new(title) {
+        unsafe { kh_set_window_title(title.as_ptr()) };
+    }
 }
 
 #[derive(Clone, Copy)]

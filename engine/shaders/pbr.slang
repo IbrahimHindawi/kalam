@@ -2,6 +2,7 @@
 #ifdef KALAM_SKINNED
 #include "skinning.slang"
 #endif
+#include "fog.slang"
 cbuffer Scene : register(b0)
 {
     float4x4 u_modelViewProj;
@@ -13,6 +14,9 @@ cbuffer Scene : register(b0)
     float4 u_cameraFlags;
     float4 u_baseColor;
     float4 u_material;
+    float4 u_fog;
+    float4 u_fogShape;
+    float4 u_ambient;
 };
 Texture2D s_baseColorTexture : register(t0);
 SamplerState s_baseColorSampler : register(s0);
@@ -111,5 +115,14 @@ float4 fsMain(Surface s) : SV_Target
     float2 ab = s_dfgTexture.Sample(s_dfgSampler,float2(nv,rough)).rg;
     // Alpha stores the nearest surface depth. Positive values mark selection.
     float outlineDepth = u_cameraFlags.z > 0.0 ? s.viewDepth : -s.viewDepth;
-    return float4(direct + irradiance*diffuse + reflection*(f0*ab.x+ab.y) + base*u_material.w, outlineDepth);
+    // u_ambient scales image-based light; w = 0 means unset and keeps it at full strength.
+    float3 ambient = u_ambient.w > 0.0 ? u_ambient.rgb : float3(1.0);
+    float3 color = direct + (irradiance*diffuse + reflection*(f0*ab.x+ab.y)) * ambient + base*u_material.w;
+    float haze = fogAmount(u_eye.xyz, s.world, u_fog, u_fogShape);
+    if (haze > 0.0) {
+        float toward = saturate(dot(-v, l));
+        float3 tint = u_fog.rgb * (1.0 + u_fogShape.z * pow(toward, 8.0));
+        color = lerp(color, tint, haze);
+    }
+    return float4(color, outlineDepth);
 }

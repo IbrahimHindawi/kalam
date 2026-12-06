@@ -1,8 +1,12 @@
 #include "fx_coverage.slang"
+#include "fog.slang"
 cbuffer FxView : register(b0)
 {
     float4x4 u_viewProj;
     float4 u_fxOpacity;
+    float4 u_fog;
+    float4 u_fogShape;
+    float4 u_eye;
 };
 Texture2D s_colorTexture : register(t0);
 SamplerState s_colorSampler : register(s0);
@@ -17,6 +21,7 @@ struct FxVertex {
     float2 uv : TEXCOORD0;
     float4 color : COLOR0;
     float4 mask : TEXCOORD1;
+    float3 world : TEXCOORD2;
 };
 
 [shader("vertex")]
@@ -26,6 +31,7 @@ FxVertex vsMain(float3 position : POSITION, float4 color : COLOR0, float2 uv : T
     vertex.uv = uv;
     vertex.color = color;
     vertex.mask = mask;
+    vertex.world = position;
     return vertex;
 }
 
@@ -43,5 +49,7 @@ float4 fsMain(FxVertex v) : SV_Target {
         if (noise < v.mask.w) coverage = 0;
     }
     coverage = saturate(coverage * v.color.a);
-    return float4(texel.rgb * v.color.rgb * coverage, coverage);
+    // Fog dims light the quads add; it never adds haze of its own.
+    float clarity = 1.0 - fogAmount(u_eye.xyz, v.world, u_fog, u_fogShape);
+    return float4(texel.rgb * v.color.rgb * coverage * clarity, coverage);
 }

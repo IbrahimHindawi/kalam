@@ -1,6 +1,33 @@
-cbuffer Tone { float4 u_exposure; float4 u_outlineColor; };
+cbuffer Tone { float4 u_exposure; float4 u_outlineColor; float4 u_bloom; };
 Texture2D s_colorTexture : register(t0);
 SamplerState s_colorSampler : register(s0);
+Texture2D s_bloomTexture : register(t1);
+SamplerState s_bloomSampler : register(s1);
+
+// Wide glow gathered from the scene's mip chain: four bilinear taps per level, tighter levels first.
+// u_bloom = (strength, threshold, knee, weight of the widest level).
+float3 bloomAt(float2 uv, float2 texel)
+{
+    float3 sum = float3(0.0);
+    float total = 0.0;
+    [unroll] for (int level = 1; level <= 6; level++) {
+        float2 step = texel * float(1 << level) * 0.75;
+        float weight = lerp(1.0, u_bloom.w, float(level - 1) / 5.0);
+        float3 s = s_bloomTexture.SampleLevel(s_bloomSampler, uv + float2(step.x, step.y), level).rgb
+                 + s_bloomTexture.SampleLevel(s_bloomSampler, uv + float2(-step.x, step.y), level).rgb
+                 + s_bloomTexture.SampleLevel(s_bloomSampler, uv + float2(step.x, -step.y), level).rgb
+                 + s_bloomTexture.SampleLevel(s_bloomSampler, uv + float2(-step.x, -step.y), level).rgb;
+        sum += s * 0.25 * weight;
+        total += weight;
+    }
+    float3 glow = sum / total;
+    float bright = max(glow.r, max(glow.g, glow.b));
+    float knee = max(u_bloom.z, 1e-4);
+    float soft = clamp(bright - u_bloom.y + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee);
+    float keep = max(soft, bright - u_bloom.y) / max(bright, 1e-4);
+    return glow * keep * u_bloom.x;
+}
 struct Quad { float4 clip : SV_Position; float2 uv : TEXCOORD0; };
 [shader("vertex")]
 Quad vsMain(float3 position : POSITION, float2 uv : TEXCOORD0) {
@@ -53,7 +80,10 @@ float4 fsMain(Quad q) : SV_Target {
         if (outlineAt(q.uv, 1.0 / u_exposure.zw, visibleDepth))
             return float4(u_outlineColor.rgb, 1.0);
     }
-    float3 hdr = max(scene.rgb * u_exposure.x, 0.0);
+    float3 lit = scene.rgb;
+    if (u_bloom.x > 0.0)
+        lit += bloomAt(q.uv, 1.0 / u_exposure.zw);
+    float3 hdr = max(lit * u_exposure.x, 0.0);
     // Fixed scene-linear inputs exercise the same tone and sRGB path as the scene.
     float pixelY = q.clip.y;
 #ifdef KALAM_GLES

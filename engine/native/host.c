@@ -360,6 +360,28 @@ uint32_t kh_play_input(float cursor[2], float rect[4], const uint32_t bindings[8
     return input;
 }
 
+/* Ask bgfx for a TGA of the next presented frame, written to `<path>.tga`. */
+void kh_capture_frame(const char *path) {
+    if (path && *path)
+        bgfx_request_screen_shot((bgfx_frame_buffer_handle_t){UINT16_MAX}, path);
+}
+
+/* Query any key by SDL name ("W", "Left Shift", "Space"): bit 0 held, bit 1 pressed this frame. */
+uint32_t kh_key_state(const char *name) {
+    if (!name || !window || SDL_GetKeyboardFocus() != window)
+        return 0;
+    SDL_Scancode key = SDL_GetScancodeFromName(name);
+    if (key <= SDL_SCANCODE_UNKNOWN || key >= SDL_SCANCODE_COUNT)
+        return 0;
+    const bool *keys = SDL_GetKeyboardState(NULL);
+    return (keys[key] ? 1u : 0u) | (play_pressed[key] ? 2u : 0u);
+}
+
+void kh_set_window_title(const char *title) {
+    if (window && title)
+        SDL_SetWindowTitle(window, title);
+}
+
 void kh_play_audio(const float *samples, int count) {
     if (!play_audio_attempted) {
         play_audio_attempted = true;
@@ -651,7 +673,11 @@ static int run_host(int argc, char **argv) {
     if (smoke && !test_lifecycle)
         flags |= SDL_WINDOW_HIDDEN;
 #endif
+#ifdef KALAM_GAME_APPLICATION
+    window = SDL_CreateWindow(scene, 1280, 800, flags);
+#else
     window = SDL_CreateWindow("Kalam", 960, 600, flags);
+#endif
 #endif
 #endif
     if (!window)
