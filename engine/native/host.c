@@ -377,6 +377,108 @@ uint32_t kh_key_state(const char *name) {
     return (keys[key] ? 1u : 0u) | (play_pressed[key] ? 2u : 0u);
 }
 
+/* Game pointer capture, mouse button edges and the first gamepad, for action games.
+   Capture hides the cursor and reports every motion through kh_next's dx/dy. */
+static bool game_pointer_capture;
+static unsigned pointer_pressed;
+static float pointer_wheel;
+static SDL_Gamepad *game_pad;
+static bool game_pad_attempted;
+static uint32_t game_pad_pressed;
+
+static void release_pointer_capture(void) {
+    if (game_pointer_capture && window)
+        SDL_SetWindowRelativeMouseMode(window, false);
+    game_pointer_capture = false;
+}
+
+void kh_set_pointer_capture(bool enabled) {
+    if (!window)
+        return;
+    bool want = enabled && SDL_GetKeyboardFocus() == window;
+#ifdef KALAM_NATIVE_EDITOR
+    want = want && (kh_ui_play_session() & 3u) == 1u && !native_camera_drag;
+#endif
+    if (want == game_pointer_capture)
+        return;
+    if (!want)
+        release_pointer_capture();
+    else if (SDL_SetWindowRelativeMouseMode(window, true))
+        game_pointer_capture = true;
+}
+
+/* Bits 0-2 hold left, right and middle; bits 4-6 report presses since the previous frame;
+   bit 8 reports capture. The wheel accumulates notches since the previous frame. */
+uint32_t kh_pointer(float *wheel) {
+    *wheel = 0;
+    if (!window || SDL_GetKeyboardFocus() != window)
+        return 0;
+    float x, y;
+    const SDL_MouseButtonFlags buttons = SDL_GetMouseState(&x, &y);
+    bool inside = game_pointer_capture || SDL_GetMouseFocus() == window;
+#ifdef KALAM_NATIVE_EDITOR
+    inside = game_pointer_capture ||
+        (inside && (kh_ui_play_session() & 3u) == 1u && kh_ui_viewport_hit(x, y) && !native_camera_drag);
+#endif
+    if (!inside)
+        return 0;
+    *wheel = pointer_wheel;
+    const uint32_t held = ((buttons & SDL_BUTTON_LMASK) ? 1u : 0u) | ((buttons & SDL_BUTTON_RMASK) ? 2u : 0u) |
+        ((buttons & SDL_BUTTON_MMASK) ? 4u : 0u);
+    return held | (pointer_pressed << 4) | (game_pointer_capture ? 256u : 0u);
+}
+
+/* Axes follow SDL_GamepadAxis, scaled to -1..1 (triggers 0..1). Returns held buttons as
+   SDL_GamepadButton bits with bit 31 set while a pad is connected; presses go to *pressed. */
+uint32_t kh_gamepad(float axes[6], uint32_t *pressed) {
+    if (!game_pad_attempted) {
+        game_pad_attempted = true;
+        if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+            SDL_Log("Gamepad input unavailable: %s", SDL_GetError());
+    }
+    for (int i = 0; i < 6; i++)
+        axes[i] = 0;
+    *pressed = 0;
+    if (!game_pad || !window || SDL_GetKeyboardFocus() != window)
+        return 0;
+    for (int i = 0; i < 6; i++)
+        axes[i] = SDL_clamp(SDL_GetGamepadAxis(game_pad, (SDL_GamepadAxis)i) / 32767.f, -1.f, 1.f);
+    uint32_t held = 1u << 31;
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT && i < 31; i++)
+        if (SDL_GetGamepadButton(game_pad, (SDL_GamepadButton)i))
+            held |= 1u << i;
+    *pressed = game_pad_pressed;
+    return held;
+}
+
+/* Record edges and gamepad events. Returns true when captured motion was consumed. */
+static bool game_input_event(const SDL_Event *e, float *dx, float *dy) {
+    if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && e->button.which != SDL_TOUCH_MOUSEID) {
+        if (e->button.button == SDL_BUTTON_LEFT) pointer_pressed |= 1u;
+        if (e->button.button == SDL_BUTTON_RIGHT) pointer_pressed |= 2u;
+        if (e->button.button == SDL_BUTTON_MIDDLE) pointer_pressed |= 4u;
+    }
+    if (e->type == SDL_EVENT_MOUSE_WHEEL)
+        pointer_wheel += e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
+    if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST || e->type == SDL_EVENT_WINDOW_MINIMIZED)
+        release_pointer_capture();
+    if (e->type == SDL_EVENT_GAMEPAD_ADDED && !game_pad)
+        game_pad = SDL_OpenGamepad(e->gdevice.which);
+    if (e->type == SDL_EVENT_GAMEPAD_REMOVED && game_pad && SDL_GetGamepadID(game_pad) == e->gdevice.which) {
+        SDL_CloseGamepad(game_pad);
+        game_pad = NULL;
+    }
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && game_pad && e->gbutton.which == SDL_GetGamepadID(game_pad) &&
+        e->gbutton.button < 31)
+        game_pad_pressed |= 1u << e->gbutton.button;
+    if (game_pointer_capture && e->type == SDL_EVENT_MOUSE_MOTION && e->motion.which != SDL_TOUCH_MOUSEID) {
+        *dx += e->motion.xrel;
+        *dy += e->motion.yrel;
+        return true;
+    }
+    return false;
+}
+
 void kh_set_window_title(const char *title) {
     if (window && title)
         SDL_SetWindowTitle(window, title);
@@ -416,6 +518,9 @@ int kh_next(float *dt, float *dx, float *dy, unsigned *w, unsigned *h) {
     int width = 0, height = 0, reload = 0;
     lens_edges = 0;
     SDL_zeroa(play_pressed);
+    pointer_pressed = 0;
+    pointer_wheel = 0;
+    game_pad_pressed = 0;
     game_back_pressed = false;
     if (test_lifecycle) {
         if (test_step == 0) {
@@ -441,6 +546,8 @@ int kh_next(float *dt, float *dx, float *dy, unsigned *w, unsigned *h) {
     }
     SDL_GetWindowSizeInPixels(window, &width, &height);
     while (SDL_PollEvent(&e)) {
+        if (game_input_event(&e, dx, dy))
+            continue;
 #ifdef KALAM_NATIVE_EDITOR
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             native_stop_camera();
@@ -705,6 +812,10 @@ static int run_host(int argc, char **argv) {
     previous = SDL_GetTicksNS();
     result = kh_run(smoke, scene, lens);
 finish:
+    release_pointer_capture();
+    if (game_pad) SDL_CloseGamepad(game_pad);
+    game_pad = NULL;
+    game_pad_attempted = false;
     if (play_audio) SDL_DestroyAudioStream(play_audio);
     play_audio = NULL;
     play_audio_attempted = false;

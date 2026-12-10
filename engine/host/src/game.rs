@@ -264,6 +264,9 @@ extern "C" {
     fn kh_set_window_title(title: *const std::ffi::c_char);
     fn kh_capture_frame(path: *const std::ffi::c_char);
     fn kh_key_state(name: *const std::ffi::c_char) -> u32;
+    fn kh_set_pointer_capture(enabled: bool);
+    fn kh_pointer(wheel: *mut f32) -> u32;
+    fn kh_gamepad(axes: *mut f32, pressed: *mut u32) -> u32;
     fn kh_set_atmosphere(fog: *const f32, shape: *const f32, bloom: *const f32, ambient: *const f32, clear: u32, use_clear: i32);
 }
 
@@ -393,4 +396,76 @@ pub fn play_audio(samples: &[f32]) {
     if samples.len() <= i32::MAX as usize / std::mem::size_of::<f32>() && !samples.is_empty() {
         unsafe { kh_play_audio(samples.as_ptr(), samples.len() as i32) };
     }
+}
+
+/// Mouse buttons for action games. Edges are presses since the previous frame.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Pointer {
+    /// Left, right, middle.
+    pub held: [bool; 3],
+    pub pressed: [bool; 3],
+    /// Wheel notches since the previous frame; positive scrolls away from the user.
+    pub wheel: f32,
+    /// The pointer is captured: hidden, with all motion reported in `Frame::mouse_delta`.
+    pub captured: bool,
+}
+
+/// Read the mouse buttons. Empty while the window or game viewport lacks focus.
+pub fn pointer() -> Pointer {
+    let mut wheel = 0.;
+    let bits = unsafe { kh_pointer(&mut wheel) };
+    Pointer {
+        held: [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0],
+        pressed: [bits & 16 != 0, bits & 32 != 0, bits & 64 != 0],
+        wheel,
+        captured: bits & 256 != 0,
+    }
+}
+
+/// Ask for relative mouse mode. The host releases it when the window loses focus,
+/// and in the editor whenever play stops; ask again to take it back.
+pub fn set_pointer_capture(enabled: bool) {
+    unsafe { kh_set_pointer_capture(enabled) };
+}
+
+/// The first connected gamepad. Axes and buttons follow SDL's gamepad layout.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Gamepad {
+    pub connected: bool,
+    /// Left X, left Y, right X, right Y (-1..1, down is positive), left and right trigger (0..1).
+    pub axes: [f32; 6],
+    pub held: u32,
+    pub pressed: u32,
+}
+
+impl Gamepad {
+    pub const SOUTH: u32 = 0;
+    pub const EAST: u32 = 1;
+    pub const WEST: u32 = 2;
+    pub const NORTH: u32 = 3;
+    pub const BACK: u32 = 4;
+    pub const GUIDE: u32 = 5;
+    pub const START: u32 = 6;
+    pub const LEFT_STICK: u32 = 7;
+    pub const RIGHT_STICK: u32 = 8;
+    pub const LEFT_SHOULDER: u32 = 9;
+    pub const RIGHT_SHOULDER: u32 = 10;
+    pub const DPAD_UP: u32 = 11;
+    pub const DPAD_DOWN: u32 = 12;
+    pub const DPAD_LEFT: u32 = 13;
+    pub const DPAD_RIGHT: u32 = 14;
+
+    pub fn is_held(&self, button: u32) -> bool {
+        button < 31 && self.held & (1 << button) != 0
+    }
+    pub fn was_pressed(&self, button: u32) -> bool {
+        button < 31 && self.pressed & (1 << button) != 0
+    }
+}
+
+pub fn gamepad() -> Gamepad {
+    let mut axes = [0.; 6];
+    let mut pressed = 0;
+    let held = unsafe { kh_gamepad(axes.as_mut_ptr(), &mut pressed) };
+    Gamepad { connected: held & (1 << 31) != 0, axes, held: held & !(1 << 31), pressed }
 }
