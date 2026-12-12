@@ -625,6 +625,12 @@ int kh_next(float *dt, float *dx, float *dy, unsigned *w, unsigned *h) {
         )
             return 0;
 #ifndef KALAM_NATIVE_EDITOR
+#ifdef KALAM_GAME_APPLICATION
+        if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F11 && !e.key.repeat) {
+            SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+            continue;
+        }
+#endif
         if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F5 && !e.key.repeat)
             reload = 1;
 #endif
@@ -782,6 +788,13 @@ static int run_host(int argc, char **argv) {
 #endif
 #ifdef KALAM_GAME_APPLICATION
     window = SDL_CreateWindow(scene, 1280, 800, flags);
+    /* Games start in borderless fullscreen on the desktop's own mode; F11 toggles it and
+       KALAM_WINDOWED=1 starts in a window. Smoke runs stay windowed (and hidden). */
+    if (window && !smoke) {
+        const char *windowed = SDL_getenv("KALAM_WINDOWED");
+        if (!windowed || !windowed[0] || windowed[0] == '0')
+            SDL_SetWindowFullscreen(window, true);
+    }
 #else
     window = SDL_CreateWindow("Kalam", 960, 600, flags);
 #endif
