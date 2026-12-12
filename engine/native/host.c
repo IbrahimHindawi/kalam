@@ -625,7 +625,7 @@ int kh_next(float *dt, float *dx, float *dy, unsigned *w, unsigned *h) {
         )
             return 0;
 #ifndef KALAM_NATIVE_EDITOR
-        if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_R && !e.key.repeat)
+        if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F5 && !e.key.repeat)
             reload = 1;
 #endif
         if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F1 && !e.key.repeat)

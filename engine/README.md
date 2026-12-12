@@ -1,6 +1,6 @@
 # Kalam Rust renderer
 
-The scene and assets live in Rust. A private C99 bridge owns SDL's window, native surface and bgfx command submission. The preview shows a grid of metallic/roughness materials, an asymmetric textured sphere, a shadow receiver and an alpha-blended sprite. Drag with the mouse or one finger to orbit. Escape closes the Windows window. Press R to reload the deployed scene and material together. Invalid edits leave the current scene and camera intact.
+The scene and assets live in Rust. A private C99 bridge owns SDL's window, native surface and bgfx command submission. The preview shows a grid of metallic/roughness materials, an asymmetric textured sphere, a shadow receiver and an alpha-blended sprite. Drag with the mouse or one finger to orbit. Escape closes the Windows window. Press F5 to reload the deployed scene and material together. Invalid edits leave the current scene and camera intact.
 
 ## Windows build
 
@@ -72,7 +72,7 @@ In a Windows scene, press **F1** to build the panel from
 `assets/lenses/inspect.json`. The default panel binds sliders to player speed
 and renderer exposure. Controls that do not apply to the scene are omitted.
 The panel captures input while open. Press F1 again to release the panel and
-resume movement. Edits stay in the live scene until R reloads the authored files.
+resume movement. Edits stay in the live scene until F5 reloads the authored files.
 Reopening reads the descriptor again.
 
 The descriptor sets the title, labels, order, and bindings. The bindings own
