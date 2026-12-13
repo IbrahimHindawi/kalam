@@ -2,6 +2,9 @@
 #ifdef KALAM_SKINNED
 #include "skinning.slang"
 #endif
+#ifdef KALAM_VAT
+#include "vat.slang"
+#endif
 #include "fog.slang"
 cbuffer Scene : register(b0)
 {
@@ -40,6 +43,10 @@ struct Surface {
     float2 uv : TEXCOORD2;
     float4 lightClip : TEXCOORD3;
     float viewDepth : TEXCOORD4;
+#ifdef KALAM_VAT
+    // Recolour: rgb replaces the texture's colour when w is 1 (hit flashes, tags).
+    float4 tint : TEXCOORD5;
+#endif
 };
 
 [shader("vertex")]
@@ -47,14 +54,29 @@ Surface vsMain(float3 position : POSITION, float3 normal : NORMAL, float2 uv : T
 #ifdef KALAM_SKINNED
                , float4 joints : TEXCOORD1, float4 weights : TEXCOORD2
 #endif
+#ifdef KALAM_VAT
+               , uint instance : SV_InstanceID
+#endif
 )
 {
 #ifdef KALAM_SKINNED
     position = skinPosition(position, joints, weights);
     normal = skinNormal(normal, joints, weights);
 #endif
-    float4 p = float4(position, 1);
     Surface s;
+#ifdef KALAM_VAT
+    // The model matrix is the identity: each instance carries its own placement.
+    VatInstance i = vatInstance(instance);
+    VatVertex vat = vatVertex(position.x, i);
+    float4 p = float4(vat.position, 1);
+    s.clip = mul(u_modelViewProj, p);
+    s.viewDepth = s.clip.w;
+    s.world = vat.position;
+    s.normal = vat.normal;
+    s.uv = uv;
+    s.tint = i.recolour;
+#else
+    float4 p = float4(position, 1);
     s.clip = mul(u_modelViewProj, p);
     s.viewDepth = s.clip.w;
     s.world = mul(u_model, p).xyz;
@@ -63,6 +85,7 @@ Surface vsMain(float3 position : POSITION, float3 normal : NORMAL, float2 uv : T
     float3x3 cof = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     s.normal = mul(cof, normal) * sign(determinant(m));
     s.uv = uv;
+#endif
     s.lightClip = mul(u_lightViewProj, float4(s.world, 1));
     return s;
 }
@@ -71,6 +94,9 @@ Surface vsMain(float3 position : POSITION, float3 normal : NORMAL, float2 uv : T
 float4 fsMain(Surface s) : SV_Target
 {
     float3 base = u_baseColor.rgb * s_baseColorTexture.Sample(s_baseColorSampler, s.uv).rgb;
+#ifdef KALAM_VAT
+    if (s.tint.w > 0.5) base = s.tint.rgb;
+#endif
     float4 mr = s_materialTexture.Sample(s_materialSampler, s.uv);
     float rough = clamp(u_material.y * mr.g, 0.045, 1.0);
     float metal = saturate(u_material.x * mr.b);

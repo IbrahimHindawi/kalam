@@ -1,10 +1,10 @@
 //! Rust interface for a statically linked game. The native host owns SDL and bgfx.
 pub use crate::host::{
-    draws, entity_bounds, gpu_skinning_available, load_scene, pick_entity, render_view, render_view_at, upload,
+    crowds_available, draws, entity_bounds, gpu_skinning_available, CrowdInstance, load_scene, pick_entity, render_view, render_view_at, upload,
     render_view_at_fx, Assets, Draw, FxBlend, FxMesh, FxMeshSurface, FxOpacity, FxQuad, FxQuadSurface, RenderAssets, WorldFx,
 };
 pub use crate::panel::{Image as HudImage, WIDTH as HUD_WIDTH};
-pub use crate::resources::{Handle, Mesh, SkinPalette, Texture};
+pub use crate::resources::{Crowd, Handle, Mesh, SkinPalette, Texture};
 pub use crate::viewport::{
     camera_offset, frame_camera, viewport_projection, viewport_ray, viewport_size,
 };

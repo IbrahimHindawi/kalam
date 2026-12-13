@@ -7,14 +7,15 @@
 
 #define INVALID UINT16_MAX
 #define VALID(handle) ((handle).idx != INVALID)
-enum { SHADOW, SCENE, TONE, SPRITE, SKIN_SHADOW, SKIN_SCENE, FX_QUADS, FX_MESH, MSDF_TEXT,
+enum { SHADOW, SCENE, TONE, SPRITE, SKIN_SHADOW, SKIN_SCENE, FX_QUADS, FX_MESH, MSDF_TEXT, VAT_SHADOW, VAT_SCENE,
 #ifdef KALAM_NATIVE_EDITOR
        EDITOR_UI,
 #endif
        PASS_COUNT };
 enum { BASE, MATERIAL, LIGHT_DIR, LIGHT_COLOR, EYE, LIGHT_VP, FLAGS, EXPOSURE, OUTLINE_COLOR, TINT, FX_UV, FX_SCROLL, FX_OPACITY, FX_MAPS, FX_DISSOLVE, FX_WAVE, FX_WAVE_SHAPE, MSDF_RANGE, FOG, FOG_SHAPE, BLOOM, AMBIENT, UNIFORM_COUNT };
-enum { BASE_TEX, MATERIAL_TEX, SHADOW_TEX, IRRADIANCE, PREFILTER, DFG, SCREEN, SKIN_PALETTE, NORMAL_TEX, FX_OPACITY_TEX, FX_RAMP_TEX, FX_DISSOLVE_TEX, BLOOM_TEX, SAMPLER_COUNT };
-static const char *const pass_names[] = {"depth", "pbr", "tone", "sprite", "depth_skin", "pbr_skin", "world_fx", "mesh_fx", "msdf"
+enum { BASE_TEX, MATERIAL_TEX, SHADOW_TEX, IRRADIANCE, PREFILTER, DFG, SCREEN, SKIN_PALETTE, NORMAL_TEX, FX_OPACITY_TEX, FX_RAMP_TEX, FX_DISSOLVE_TEX, BLOOM_TEX, VAT_TEX, VAT_INSTANCES_TEX, SAMPLER_COUNT };
+static const char *const pass_names[] = {"depth", "pbr", "tone", "sprite", "depth_skin", "pbr_skin", "world_fx", "mesh_fx", "msdf",
+                                        "depth_vat", "pbr_vat"
 #ifdef KALAM_NATIVE_EDITOR
                                         , "editor_ui"
 #endif
@@ -27,7 +28,7 @@ static const char *const uniform_names[] = {"u_baseColor",   "u_material", "u_li
                                             "u_fog", "u_fogShape", "u_bloom", "u_ambient"};
 static const char *const sampler_names[] = {"s_baseColor", "s_material", "s_shadow", "s_irradiance",
                                             "s_prefilter", "s_dfg",      "s_color", "s_skinPalette", "s_normal",
-                                            "s_fxOpacity", "s_fxRamp", "s_fxDissolve", "s_bloom"};
+                                            "s_fxOpacity", "s_fxRamp", "s_fxDissolve", "s_bloom", "s_vat", "s_vatInstances"};
 static bgfx_program_handle_t programs[PASS_COUNT];
 static bgfx_uniform_handle_t uniforms[UNIFORM_COUNT], samplers[SAMPLER_COUNT];
 static bgfx_texture_handle_t env[3];
@@ -76,7 +77,7 @@ void kalam_embed_drawn_view(float view[16]) {
 }
 #endif
 static bool open_device;
-enum { SLOTS = 512, POSE_COLUMNS = 6, POSE_ROWS = 256, POSE_STAGE = 6 };
+enum { SLOTS = 512, POSE_COLUMNS = 6, POSE_ROWS = 256, POSE_STAGE = 6, VAT_STAGE = 6 };
 typedef struct {
     bgfx_vertex_buffer_handle_t vb;
     bgfx_dynamic_vertex_buffer_handle_t dynamic_vb;
@@ -90,6 +91,14 @@ static bgfx_texture_handle_t textures[SLOTS];
 static uint16_t pose_counts[SLOTS];
 static bool pose_uploaded[SLOTS];
 static uint32_t mesh_gen[SLOTS], tex_gen[SLOTS];
+/* Crowds: a texture slot holding a model's baked frames (vertex animation texture), plus a second texture
+   with this frame's instances, five RGBA32F texels each and VAT_PER_ROW to a row, filled by
+   kh_crowd_instances. The shader finds an instance's texels by SV_InstanceID. */
+enum { VAT_FLOATS = 20, VAT_STRIDE = VAT_FLOATS * 4, VAT_PER_ROW = 512, VAT_ROWS = 32,
+       VAT_MAX = VAT_PER_ROW * VAT_ROWS, VAT_INSTANCE_STAGE = 8 };
+static bgfx_texture_handle_t crowd_instance_tex[SLOTS];
+static uint32_t crowd_count[SLOTS];
+static bool crowd_slot[SLOTS];
 static uint32_t quad, overlay, icon;
 static const uint16_t quad_indices[] = {0, 1, 2, 2, 3, 0};
 
@@ -201,12 +210,63 @@ int kh_upload_palette(uint32_t id, const float *values, uint16_t joints) {
     pose_uploaded[slot] = true;
     return 1;
 }
+bool kh_crowd_supported(void) {
+    // This bgfx always has instancing; the programs are what a backend may lack.
+    return open_device && VALID(programs[VAT_SHADOW]) && VALID(programs[VAT_SCENE]);
+}
+uint32_t kh_crowd(const float *rgba, uint32_t w, uint32_t h) {
+    if (!kh_crowd_supported() || !rgba || !w || !h || w > bgfx_get_caps()->limits.maxTextureSize ||
+        h > bgfx_get_caps()->limits.maxTextureSize)
+        return 0;
+    for (uint32_t i = 0; i < SLOTS; i++) {
+        if (VALID(textures[i]) || tex_gen[i] == UINT32_MAX / SLOTS)
+            continue;
+        textures[i] = bgfx_create_texture_2d((uint16_t)w, (uint16_t)h, false, 1, BGFX_TEXTURE_FORMAT_RGBA32F,
+                                             BGFX_SAMPLER_POINT | BGFX_SAMPLER_UVW_CLAMP,
+                                             bgfx_copy(rgba, w * h * 4 * (uint32_t)sizeof(float)), 0);
+        if (!VALID(textures[i]))
+            return 0;
+        crowd_instance_tex[i] = bgfx_create_texture_2d(VAT_PER_ROW * 5, VAT_ROWS, false, 1, BGFX_TEXTURE_FORMAT_RGBA32F,
+                                                       BGFX_SAMPLER_POINT | BGFX_SAMPLER_UVW_CLAMP, NULL, 0);
+        if (!VALID(crowd_instance_tex[i])) {
+            bgfx_destroy_texture(textures[i]);
+            textures[i].idx = INVALID;
+            return 0;
+        }
+        crowd_slot[i] = true;
+        crowd_count[i] = 0;
+        return ++tex_gen[i] * SLOTS + i;
+    }
+    return 0;
+}
+int kh_crowd_instances(uint32_t id, const float *data, uint32_t count) {
+    const uint32_t slot = id % SLOTS;
+    if (!matches(id, tex_gen) || !VALID(textures[slot]) || !crowd_slot[slot] || (count && !data))
+        return 0;
+    if (count > VAT_MAX)
+        count = VAT_MAX;
+    crowd_count[slot] = count;
+    if (!count)
+        return 1;
+    // Whole rows: the last one is padded, its tail never read.
+    const uint32_t rows = (count + VAT_PER_ROW - 1) / VAT_PER_ROW;
+    const bgfx_memory_t *mem = bgfx_alloc(rows * VAT_PER_ROW * VAT_STRIDE);
+    memcpy(mem->data, data, (size_t)count * VAT_STRIDE);
+    bgfx_update_texture_2d(crowd_instance_tex[slot], 0, 0, 0, 0, VAT_PER_ROW * 5, (uint16_t)rows, mem, UINT16_MAX);
+    return 1;
+}
 void kh_drop_texture(uint32_t id) {
     bgfx_texture_handle_t *t = &textures[id % SLOTS];
     if (!matches(id, tex_gen) || !VALID(*t))
         return;
     bgfx_destroy_texture(*t);
     t->idx = INVALID;
+    if (crowd_slot[id % SLOTS]) {
+        bgfx_destroy_texture(crowd_instance_tex[id % SLOTS]);
+        crowd_instance_tex[id % SLOTS].idx = INVALID;
+        crowd_count[id % SLOTS] = 0;
+        crowd_slot[id % SLOTS] = false;
+    }
     pose_counts[id % SLOTS] = 0;
     pose_uploaded[id % SLOTS] = false;
 }
@@ -324,6 +384,7 @@ int renderer_open(void *native, uint32_t w, uint32_t h) {
     SDL_Log("backend=%s vendor=%04x device=%04x pixels=%ux%u", bgfx_get_renderer_name(init.type),
             bgfx_get_caps()->vendorId, bgfx_get_caps()->deviceId, w, h);
     memset(textures, 0xff, sizeof(textures));
+    memset(crowd_instance_tex, 0xff, sizeof(crowd_instance_tex));
     memset(env, 0xff, sizeof(env));
     memset(uniforms, 0xff, sizeof(uniforms));
     memset(samplers, 0xff, sizeof(samplers));
@@ -361,8 +422,12 @@ int renderer_open(void *native, uint32_t w, uint32_t h) {
     const uint32_t required = BGFX_CAPS_FORMAT_TEXTURE_2D | BGFX_CAPS_FORMAT_TEXTURE_VERTEX;
     const bool skin_supported = caps->limits.maxTextureSamplers > POSE_STAGE &&
         (caps->formats[BGFX_TEXTURE_FORMAT_RGBA32F] & required) == required;
+    const bool vat_formats = caps->limits.maxTextureSamplers > VAT_INSTANCE_STAGE &&
+        (caps->formats[BGFX_TEXTURE_FORMAT_RGBA32F] & required) == required;
     for (int i = 0; i < PASS_COUNT; i++) {
         if ((i == SKIN_SHADOW || i == SKIN_SCENE) && !skin_supported) continue;
+        // Crowd programs ship for Direct3D only; without them crowds report unsupported.
+        if ((i == VAT_SHADOW || i == VAT_SCENE) && (!vat_formats || !load_program(i))) continue;
         if (!load_program(i))
             goto fail;
     }
@@ -475,24 +540,57 @@ static bool bind_pose(uint32_t mesh, uint32_t palette) {
         BGFX_SAMPLER_UVW_CLAMP | BGFX_SAMPLER_POINT);
     return true;
 }
-int kh_draw_shadow(uint16_t order, uint32_t mesh, const float *model, uint32_t palette) {
+static bool crowd_valid(uint32_t mesh, uint32_t crowd) {
+    const uint32_t slot = crowd % SLOTS;
+    return kh_crowd_supported() && matches(crowd, tex_gen) && VALID(textures[slot]) && crowd_slot[slot] &&
+           !meshes[mesh % SLOTS].joints;
+}
+/* Submit the bound draw for all of the crowd's instances that fit in the transient pool this frame. */
+static void submit_crowd(uint16_t order, int program, uint32_t crowd) {
+    const uint32_t slot = crowd % SLOTS;
+    // One instanced draw: the shader finds each instance's texels by SV_InstanceID, which restarts at zero
+    // per draw, so the instances cannot be split across draws. The buffer itself is never read.
+    const uint32_t count = bgfx_get_avail_instance_data_buffer(crowd_count[slot], 16);
+    if (!count) {
+        bgfx_discard(BGFX_DISCARD_ALL);
+        return;
+    }
+    bgfx_instance_data_buffer_t idb;
+    bgfx_alloc_instance_data_buffer(&idb, count, 16);
+    bgfx_set_instance_data_buffer(&idb, 0, count);
+    bgfx_set_texture(VAT_STAGE, samplers[VAT_TEX], textures[slot], BGFX_SAMPLER_UVW_CLAMP | BGFX_SAMPLER_POINT);
+    bgfx_set_texture(VAT_INSTANCE_STAGE, samplers[VAT_INSTANCES_TEX], crowd_instance_tex[slot],
+                     BGFX_SAMPLER_UVW_CLAMP | BGFX_SAMPLER_POINT);
+    bgfx_submit(order, programs[program], 0, BGFX_DISCARD_ALL);
+}
+
+int kh_draw_shadow(uint16_t order, uint32_t mesh, const float *model, uint32_t palette, uint32_t crowd) {
     if (!matches(mesh, mesh_gen) || !meshes[mesh % SLOTS].indices)
         return 0;
+    if (crowd && (palette || !crowd_valid(mesh, crowd))) return 0;
+    if (crowd && !crowd_count[crowd % SLOTS]) return 1;
     if (!bind_pose(mesh, palette)) return 0;
     bind_mesh(mesh);
     bgfx_set_transform(model, 1);
     bgfx_set_state(BGFX_STATE_WRITE_MASK | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA, 0);
+    if (crowd) {
+        submit_crowd(order, VAT_SHADOW, crowd);
+        return 1;
+    }
     bgfx_submit(order, programs[palette ? SKIN_SHADOW : SHADOW], 0, BGFX_DISCARD_ALL);
     return 1;
 }
 int kh_draw_lit(uint16_t order, uint32_t mesh, const float *model, const float *color, const float *material,
                 const float *light_vp, const float *flags, const float *light_dir, const float *light_color,
-                const float *eye, uint32_t base_tex, uint32_t mr_tex, uint32_t palette, uint32_t normal_tex) {
+                const float *eye, uint32_t base_tex, uint32_t mr_tex, uint32_t palette, uint32_t normal_tex,
+                uint32_t crowd) {
     if (!matches(mesh, mesh_gen) || !meshes[mesh % SLOTS].indices || !matches(base_tex, tex_gen) ||
         !VALID(textures[base_tex % SLOTS]) || !matches(mr_tex, tex_gen) || !VALID(textures[mr_tex % SLOTS]))
         return 0;
     if (normal_tex && (!matches(normal_tex, tex_gen) || !VALID(textures[normal_tex % SLOTS])))
         return 0;
+    if (crowd && (palette || !crowd_valid(mesh, crowd))) return 0;
+    if (crowd && !crowd_count[crowd % SLOTS]) return 1;
     if (!bind_pose(mesh, palette)) return 0;
 #ifdef KALAM_EMBEDDED
     drawn_light_x = light_dir[0];
@@ -515,6 +613,10 @@ int kh_draw_lit(uint16_t order, uint32_t mesh, const float *model, const float *
         bgfx_set_texture(3 + i, samplers[IRRADIANCE + i], env[i], UINT32_MAX);
     bgfx_set_texture(7, samplers[NORMAL_TEX], textures[(normal_tex ? normal_tex : mr_tex) % SLOTS], UINT32_MAX);
     bgfx_set_state(state, 0);
+    if (crowd) {
+        submit_crowd(order, VAT_SCENE, crowd);
+        return 1;
+    }
     bgfx_submit(order, programs[palette ? SKIN_SCENE : SCENE], 0, BGFX_DISCARD_ALL);
     return 1;
 }

@@ -28,7 +28,10 @@ TOOLS = {
     ),
 }
 ATTR = {"POSITION": "a_position", "NORMAL": "a_normal", "COLOR0": "a_color0",
-        "TEXCOORD0": "a_texcoord0", "TEXCOORD1": "a_texcoord1", "TEXCOORD2": "a_texcoord2"}
+        "TEXCOORD0": "a_texcoord0", "TEXCOORD1": "a_texcoord1", "TEXCOORD2": "a_texcoord2",
+        # Instance data, as bgfx names it: i_data0 is TEXCOORD7, counting down.
+        "TEXCOORD7": "i_data0", "TEXCOORD6": "i_data1", "TEXCOORD5": "i_data2", "TEXCOORD4": "i_data3",
+        "TEXCOORD3": "i_data4"}
 TARGETS = {"windows": ("dx11", "s_5_0"), "android": ("spirv", "spirv"), "android-gles": ("essl", "300_es")}
 PROGRAMS = {
     "pbr": (
@@ -51,6 +54,13 @@ PROGRAMS = {
 for name in ("pbr", "depth"):
     attrs, vs, fs = PROGRAMS[name]
     PROGRAMS[name + "_skin"] = (attrs + ["TEXCOORD1", "TEXCOORD2"], vs + ["s_skinPalette"], fs)
+INSTANCE = []  # VAT instances are found by SV_InstanceID, not an attribute
+# Crowds drawn from vertex animation textures, instanced. shaderc does not map instance data for SPIR-V or
+# GLSL ES here, so these ship for Direct3D only; the renderer treats them as optional.
+WINDOWS_ONLY = {"pbr_vat", "depth_vat"}
+# Instances carry their own placement, so the model matrix goes unused.
+PROGRAMS["pbr_vat"] = (PROGRAMS["pbr"][0] + INSTANCE, ["u_modelViewProj", "u_lightViewProj", "s_vat", "s_vatInstances"], PROGRAMS["pbr"][2])
+PROGRAMS["depth_vat"] = (PROGRAMS["depth"][0] + INSTANCE, PROGRAMS["depth"][1] + ["s_vat", "s_vatInstances"], PROGRAMS["depth"][2])
 
 
 def tool(name, bootstrap):
@@ -104,7 +114,7 @@ def stage_abi(code, stage, attrs, varyings):
         raise ValueError(f"Slang output has no {entry} entry point")
     code = re.sub(rf"\b{entry}\(", "main(", code)
     if stage == "vs":
-        found = re.findall(r"\b(\w+)\s*:\s*(POSITION|NORMAL|COLOR0|TEXCOORD[012])\b", signature[1])
+        found = re.findall(r"\b(\w+)\s*:\s*(POSITION|NORMAL|COLOR0|TEXCOORD[0-7])\b", signature[1])
         if [semantic for _, semantic in found] != attrs:
             raise ValueError(f"Unexpected vertex inputs: {found}")
         for var, semantic in found:
@@ -207,7 +217,8 @@ def inspect_record(path, stage, expected, attrs, reflected, backend):
         raise ValueError(f"{path.name}: invalid shader payload")
     if stage == "vs":
         attr_ids = {"POSITION": 1, "NORMAL": 2, "COLOR0": 5,
-                    "TEXCOORD0": 16, "TEXCOORD1": 17, "TEXCOORD2": 18}
+                    "TEXCOORD0": 16, "TEXCOORD1": 17, "TEXCOORD2": 18,
+                    **{f"TEXCOORD{i}": 16 + i for i in range(3, 8)}}
         start = offset + 5 + size
         actual = struct.unpack_from(f"<{data[start]}H", data, start + 1)
         if list(actual) != [attr_ids[a] for a in attrs]:
@@ -249,6 +260,8 @@ def build(platform, slang, shaderc, staging):
         reflection = Path(temp) / "reflection.json"
         (Path(temp) / "varying.def.sc").write_text("// bgfx raw path gets linkage from stage directives.\n")
         for name, (attrs, vs_bindings, fs_bindings) in PROGRAMS.items():
+            if name in WINDOWS_ONLY and platform != "windows":
+                continue
             source = ENGINE / "shaders" / (name + ".slang")
             for stage, kind in (("vs", "vertex"), ("fs", "fragment")):
                 output = folder / f"{name}.{stage}.bin"

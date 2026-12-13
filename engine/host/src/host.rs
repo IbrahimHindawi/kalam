@@ -1,5 +1,5 @@
 use crate::panel::{Panel, WIDTH as PANEL_WIDTH};
-use crate::resources::{Handle, Mesh, SkinPalette, Table, Texture};
+use crate::resources::{Crowd, Handle, Mesh, SkinPalette, Table, Texture};
 use crate::viewport::{
     camera_offset, fly_editor_camera, frame_camera, viewport_projection, viewport_ray,
     viewport_size,
@@ -66,7 +66,10 @@ extern "C" {
     fn kh_drop_mesh(h: u32);
     fn kh_drop_texture(h: u32);
     fn kh_begin_geometry(order: u16, shadow: i32, view: *const f32, proj: *const f32, clear: u32);
-    fn kh_draw_shadow(order: u16, mesh: u32, model: *const f32, palette: u32) -> i32;
+    fn kh_draw_shadow(order: u16, mesh: u32, model: *const f32, palette: u32, crowd: u32) -> i32;
+    fn kh_crowd_supported() -> bool;
+    fn kh_crowd(rgba: *const f32, w: u32, h: u32) -> u32;
+    fn kh_crowd_instances(id: u32, data: *const f32, count: u32) -> i32;
     fn kh_draw_lit(
         order: u16,
         mesh: u32,
@@ -82,6 +85,7 @@ extern "C" {
         mr: u32,
         palette: u32,
         normal: u32,
+        crowd: u32,
     ) -> i32;
     fn kh_live_resources() -> i32;
     fn kh_tonemap(order: u16, exposure: f32, show_outline: i32);
@@ -94,11 +98,29 @@ pub fn gpu_skinning_available() -> bool {
     unsafe { kh_gpu_skinning() }
 }
 
+/// Whether crowds (vertex animation textures, drawn instanced) work on this device and backend.
+pub fn crowds_available() -> bool {
+    unsafe { kh_crowd_supported() }
+}
+
+/// One crowd instance: an affine placement as three rows (rotation columns' x, y, z and the translation),
+/// the two baked frames to blend and how far, and a recolour.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CrowdInstance {
+    pub rows: [[f32; 4]; 3],
+    /// First frame, second frame, blend from first to second; w unused.
+    pub frames: [f32; 4],
+    /// Linear rgb that replaces the texture's colour when w is 1.
+    pub recolour: [f32; 4],
+}
+
 #[derive(Default)]
 pub struct Assets {
     meshes: Table<Mesh>,
     textures: Table<Texture>,
     palettes: Table<SkinPalette>,
+    crowds: Table<Crowd>,
 }
 impl Assets {
     pub fn skinned_mesh(&mut self, skin: &Skin) -> Result<Handle<Mesh>, String> {
@@ -134,6 +156,25 @@ impl Assets {
             return Err("skin palette upload does not match its joint count".into());
         }
         Ok(())
+    }
+    /// A crowd model's baked frames: `width` vertices across, two rows per frame (position, then normal), as
+    /// RGBA floats. Fails where crowds are not available (see `crowds_available`).
+    pub fn crowd(&mut self, rows: &[[f32; 4]], width: u32, height: u32) -> Result<Handle<Crowd>, String> {
+        if rows.len() != width as usize * height as usize {
+            return Err("crowd frames do not match their size".into());
+        }
+        self.crowds.insert(unsafe { kh_crowd(rows.as_ptr().cast(), width, height) })
+    }
+    /// The instances to draw a crowd with this frame, replacing the last set.
+    pub fn crowd_instances(&self, crowd: Handle<Crowd>, instances: &[CrowdInstance]) -> Result<(), String> {
+        let id = self.crowds.get(crowd).ok_or("invalid crowd")?;
+        if unsafe { kh_crowd_instances(id, instances.as_ptr().cast(), instances.len() as u32) } == 0 {
+            return Err("crowd instances rejected".into());
+        }
+        Ok(())
+    }
+    pub fn drop_crowd(&mut self, crowd: Handle<Crowd>) {
+        self.crowds.remove(crowd, |handle| unsafe { kh_drop_texture(handle) });
     }
     pub fn mesh(&mut self, g: &Geometry) -> Result<Handle<Mesh>, String> {
         self.meshes.insert(unsafe {
@@ -187,6 +228,7 @@ impl Assets {
         self.meshes.clear(|_| {});
         self.textures.clear(|_| {});
         self.palettes.clear(|_| {});
+        self.crowds.clear(|_| {});
     }
     pub fn drop_texture(&mut self, texture: Handle<Texture>) {
         self.textures
@@ -445,6 +487,8 @@ pub struct Draw {
     pub emissive: f32,
     pub selected: bool,
     pub palette: Option<Handle<SkinPalette>>,
+    /// Draw `mesh` once per instance of this crowd, posed from its frames (`model` then goes unused).
+    pub crowd: Option<Handle<Crowd>>,
 }
 pub fn draws<'a>(
     scene: &Scene,
@@ -483,6 +527,7 @@ pub fn draws<'a>(
             emissive: 0.,
             selected: id.0 == selected,
             palette: None,
+            crowd: None,
         });
     }
     list
@@ -706,6 +751,9 @@ pub fn render_view_at_fx(
     const OPAQUE: u16 = 1;
     const TRANSPARENT: u16 = 2;
     const TONEMAP: u16 = 3;
+    let crowd = |item: &Draw| -> Result<u32, String> {
+        item.crowd.map_or(Ok(0), |handle| assets.crowds.get(handle).ok_or_else(|| "invalid draw crowd".into()))
+    };
     let palette = |item: &Draw| -> Result<u32, String> {
         item.palette.map_or(Ok(0), |handle| {
             assets
@@ -726,7 +774,7 @@ pub fn render_view_at_fx(
     };
     for item in list.iter().filter(|_| crate::game::shadows_enabled()) {
         let mesh = assets.meshes.get(item.mesh).ok_or("invalid shadow mesh")?;
-        if unsafe { kh_draw_shadow(SHADOW, mesh, item.model.as_ref().as_ptr(), palette(item)?) }
+        if unsafe { kh_draw_shadow(SHADOW, mesh, item.model.as_ref().as_ptr(), palette(item)?, crowd(item)?) }
             == 0
         {
             return Err("invalid native shadow mesh".into());
@@ -769,6 +817,7 @@ pub fn render_view_at_fx(
                 tex(item.mr)?,
                 palette(item)?,
                 item.normal.map(tex).transpose()?.unwrap_or(0),
+                crowd(item)?,
             )
         };
         if ok == 0 {

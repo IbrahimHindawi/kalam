@@ -5,6 +5,9 @@ pub struct Mesh;
 pub struct Texture;
 #[cfg(not(test))]
 pub struct SkinPalette;
+/// A crowd model's baked frames on the GPU (a vertex animation texture) and this frame's instances.
+#[cfg(not(test))]
+pub struct Crowd;
 pub struct Handle<T> {
     slot: usize,
     generation: u64,
