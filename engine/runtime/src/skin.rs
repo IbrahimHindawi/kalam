@@ -525,6 +525,22 @@ impl Skin {
         top_root: usize,
         pose: &mut Pose,
     ) -> Result<(), &'static str> {
+        self.sample_layered_palette_with(base, base_seconds, top, top_seconds, top_root, false, pose)
+    }
+
+    /// As `sample_layered_palette`; with `keep_top_heading`, the layer's root keeps the orientation the top
+    /// clip gives it in model space, so an aim held by the upper body survives a base clip that tilts the hips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_layered_palette_with(
+        &self,
+        base: usize,
+        base_seconds: f32,
+        top: usize,
+        top_seconds: f32,
+        top_root: usize,
+        keep_top_heading: bool,
+        pose: &mut Pose,
+    ) -> Result<(), &'static str> {
         if !std::sync::Arc::ptr_eq(&pose.identity, &self.identity)
             || !base_seconds.is_finite()
             || !top_seconds.is_finite()
@@ -544,6 +560,35 @@ impl Skin {
         for (index, node) in self.nodes.iter().enumerate() {
             pose.local[index] = node.rest;
         }
+        // The top clip's rotation of every ancestor of the layer root, multiplied down to the root's parent.
+        let top_parent_rotation = if keep_top_heading {
+            let mut chain = Vec::new();
+            let mut at = self.nodes[top_root].parent;
+            while let Some(index) = at {
+                chain.push(index);
+                at = self.nodes[index].parent;
+            }
+            let time = if top_clip.duration > 0. { top_seconds.rem_euclid(top_clip.duration) } else { 0. };
+            let mut rotation = Quat::IDENTITY;
+            for &index in chain.iter().rev() {
+                let mut local = self.nodes[index].rest.rotation;
+                for channel in &top_clip.channels {
+                    if channel.node == index && matches!(channel.target, Target::Rotation) {
+                        let mut cursor = 0;
+                        let value = channel.sample(time, &mut cursor);
+                        let norm = value.length_squared();
+                        if !norm.is_finite() || norm <= 1e-8 {
+                            return Err("invalid interpolated rotation");
+                        }
+                        local = Quat::from_array((value / norm.sqrt()).to_array());
+                    }
+                }
+                rotation = rotation * local;
+            }
+            Some(rotation)
+        } else {
+            None
+        };
         for (clip, seconds, upper_only) in [(base_clip, base_seconds, false), (top_clip, top_seconds, true)] {
             let time = if clip.duration > 0. { seconds.rem_euclid(clip.duration) } else { 0. };
             for &(index, rest) in &clip.animated_nodes {
@@ -573,6 +618,18 @@ impl Skin {
             }
         }
         for &index in &self.order {
+            if index == top_root {
+                if let (Some(top_parent), Some(parent)) = (top_parent_rotation, self.nodes[index].parent) {
+                    // Re-express the root's rotation under the base pose's parent so its model-space orientation
+                    // is the top clip's.
+                    let (_, base_parent, _) = pose.globals[parent].to_scale_rotation_translation();
+                    let rotation = (base_parent.inverse() * top_parent * pose.local[index].rotation).normalize();
+                    if rotation.is_finite() {
+                        pose.local[index].rotation = rotation;
+                        animated[index] = true;
+                    }
+                }
+            }
             let local = if animated[index] { pose.local[index].matrix() } else { self.nodes[index].rest_local };
             pose.local_matrices[index] = local;
             pose.globals[index] = self.nodes[index].parent.map_or(local, |parent| pose.globals[parent] * local);
