@@ -577,7 +577,9 @@ impl Skin {
             pose.local_matrices[index] = local;
             pose.globals[index] = self.nodes[index].parent.map_or(local, |parent| pose.globals[parent] * local);
         }
-        pose.sampled = None;
+        // Marked as evaluated (so the palette can be written), under a clip index no single clip has: the next
+        // plain sample then starts again from rest.
+        pose.sampled = Some((Some(usize::MAX), f32::NAN));
         pose.cpu_deformed = false;
         pose.mesh_transform = pose.globals[self.mesh_node];
         let inverse_mesh = pose.mesh_transform.inverse();
