@@ -511,6 +511,91 @@ impl Skin {
     }
 }
 
+impl Skin {
+    /// Evaluate the joint palette from two clips: `base` drives the whole body, then `top` replaces it on the
+    /// node `top_root` and everything below it (an attack on the upper body over running legs). Evaluated in
+    /// full each call, so the next single-clip sample starts fresh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_layered_palette(
+        &self,
+        base: usize,
+        base_seconds: f32,
+        top: usize,
+        top_seconds: f32,
+        top_root: usize,
+        pose: &mut Pose,
+    ) -> Result<(), &'static str> {
+        if !std::sync::Arc::ptr_eq(&pose.identity, &self.identity)
+            || !base_seconds.is_finite()
+            || !top_seconds.is_finite()
+        {
+            return Err("pose storage or time does not match the skin");
+        }
+        let base_clip = self.clips.get(base).ok_or("unknown animation clip")?;
+        let top_clip = self.clips.get(top).ok_or("unknown animation clip")?;
+        if top_root >= self.nodes.len() {
+            return Err("unknown layer node");
+        }
+        let mut upper = vec![false; self.nodes.len()];
+        for &index in &self.order {
+            upper[index] = index == top_root || self.nodes[index].parent.is_some_and(|p| upper[p]);
+        }
+        let mut animated = vec![false; self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            pose.local[index] = node.rest;
+        }
+        for (clip, seconds, upper_only) in [(base_clip, base_seconds, false), (top_clip, top_seconds, true)] {
+            let time = if clip.duration > 0. { seconds.rem_euclid(clip.duration) } else { 0. };
+            for &(index, rest) in &clip.animated_nodes {
+                if !upper_only || upper[index] {
+                    pose.local[index] = rest;
+                    animated[index] = true;
+                }
+            }
+            for channel in &clip.channels {
+                if upper_only && !upper[channel.node] {
+                    continue;
+                }
+                let mut cursor = 0;
+                let value = channel.sample(time, &mut cursor);
+                let node = &mut pose.local[channel.node];
+                match channel.target {
+                    Target::Translation => node.translation = value.truncate(),
+                    Target::Scale => node.scale = value.truncate(),
+                    Target::Rotation => {
+                        let norm = value.length_squared();
+                        if !norm.is_finite() || norm <= 1e-8 {
+                            return Err("invalid interpolated rotation");
+                        }
+                        node.rotation = Quat::from_array((value / norm.sqrt()).to_array());
+                    }
+                }
+            }
+        }
+        for &index in &self.order {
+            let local = if animated[index] { pose.local[index].matrix() } else { self.nodes[index].rest_local };
+            pose.local_matrices[index] = local;
+            pose.globals[index] = self.nodes[index].parent.map_or(local, |parent| pose.globals[parent] * local);
+        }
+        pose.sampled = None;
+        pose.cpu_deformed = false;
+        pose.mesh_transform = pose.globals[self.mesh_node];
+        let inverse_mesh = pose.mesh_transform.inverse();
+        if !inverse_mesh.is_finite() {
+            return Err("singular mesh transform");
+        }
+        for (index, &(node, inverse_bind)) in self.joints.iter().enumerate() {
+            let joint = inverse_mesh * pose.globals[node] * inverse_bind;
+            if !joint.is_finite() {
+                return Err("nonfinite joint transform");
+            }
+            pose.palette[index] = joint;
+            pose.normals[index] = normal_transform(joint);
+        }
+        Ok(())
+    }
+}
+
 impl Pose {
     /// Write the six RGBA32F texels read by both skinned vertex shaders.
     pub fn write_gpu_palette(&self, output: &mut [[f32; 4]]) -> Result<(), &'static str> {
