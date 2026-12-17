@@ -93,6 +93,12 @@ Surface vsMain(float3 position : POSITION, float3 normal : NORMAL, float2 uv : T
 [shader("fragment")]
 float4 fsMain(Surface s) : SV_Target
 {
+    // A base alpha below one draws the surface see-through, by leaving out a dithered share of its pixels.
+    if (u_baseColor.a < 0.999) {
+        const float bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+        uint2 cell = uint2(s.clip.xy) & 3u;
+        if ((bayer[cell.y * 4u + cell.x] + 0.5) / 16.0 >= u_baseColor.a) discard;
+    }
     float3 base = u_baseColor.rgb * s_baseColorTexture.Sample(s_baseColorSampler, s.uv).rgb;
 #ifdef KALAM_VAT
     if (s.tint.w > 0.5) base = s.tint.rgb;

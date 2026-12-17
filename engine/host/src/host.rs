@@ -772,7 +772,8 @@ pub fn render_view_at_fx(
             0xffff_ffff,
         )
     };
-    for item in list.iter().filter(|_| crate::game::shadows_enabled()) {
+    // See-through draws (base alpha below one) cast no shadow.
+    for item in list.iter().filter(|item| crate::game::shadows_enabled() && item.base[3] >= 0.999) {
         let mesh = assets.meshes.get(item.mesh).ok_or("invalid shadow mesh")?;
         if unsafe { kh_draw_shadow(SHADOW, mesh, item.model.as_ref().as_ptr(), palette(item)?, crowd(item)?) }
             == 0
