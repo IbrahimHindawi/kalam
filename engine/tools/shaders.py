@@ -252,7 +252,7 @@ def build(platform, slang, shaderc, staging):
     backend, profile = TARGETS[platform]
     folder = staging / backend
     folder.mkdir()
-    manifest = {"backend": backend, "profile": profile, "slang": TOOLS["slang"][-1],
+    manifest = {"backend": backend, "profile": profile, "inputs": inputs_key(platform), "slang": TOOLS["slang"][-1],
                 "bgfxToolRelease": "v1.168.9637-616", "stages": {}}
     with tempfile.TemporaryDirectory(dir=staging) as temp:
         es = backend == "essl"
@@ -294,12 +294,35 @@ def build(platform, slang, shaderc, staging):
     return folder
 
 
+def inputs_key(platform):
+    """A hash of everything a platform's shaders are built from: the sources, this script and the target."""
+    h = hashlib.sha256(platform.encode())
+    h.update(Path(__file__).read_bytes())
+    for source in sorted((ENGINE / "shaders").rglob("*")):
+        if source.is_file():
+            h.update(source.relative_to(ENGINE).as_posix().encode())
+            h.update(source.read_bytes())
+    return h.hexdigest()
+
+
+def up_to_date(platform):
+    manifest = OUT / TARGETS[platform][0] / "manifest.json"
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8")).get("inputs") == inputs_key(platform)
+    except (OSError, ValueError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=[*TARGETS, "all"], default="all")
     parser.add_argument("--bootstrap", action="store_true", help="Install verified host tools")
     parser.add_argument("--doctor", action="store_true", help="Verify executable versions")
+    parser.add_argument("--force", action="store_true", help="Rebuild even when the sources are unchanged")
     args = parser.parse_args()
+    platforms = list(TARGETS) if args.target == "all" else [args.target]
+    if not (args.doctor or args.bootstrap or args.force) and all(up_to_date(p) for p in platforms):
+        return
     slang = tool("slang", args.bootstrap)
     shaderc = tool("bgfx", args.bootstrap)
     if args.doctor:
@@ -307,8 +330,7 @@ def main():
         return
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT.parent) as temp:
-        folders = [build(p, slang, shaderc, Path(temp)) for p in
-                   (TARGETS if args.target == "all" else [args.target])]
+        folders = [build(p, slang, shaderc, Path(temp)) for p in platforms]
         for folder in folders:
             dest = OUT / folder.name
             old = Path(temp) / (folder.name+".previous")
